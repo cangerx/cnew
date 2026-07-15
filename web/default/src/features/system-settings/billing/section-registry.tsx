@@ -110,7 +110,14 @@ const BILLING_SECTIONS = [
         modelDefaults={getModelDefaults(settings)}
         groupDefaults={getGroupDefaults(settings)}
         toolPricesDefault={settings['tool_price_setting.prices']}
-        visibleTabs={['models', 'unset-models', 'tool-prices', 'upstream-sync']}
+        taskBillingDefault={settings['task_billing_setting.mode']}
+        visibleTabs={[
+          'models',
+          'unset-models',
+          'tool-prices',
+          'task-billing',
+          'upstream-sync',
+        ]}
       />
     ),
   },
@@ -123,6 +130,7 @@ const BILLING_SECTIONS = [
         modelDefaults={getModelDefaults(settings)}
         groupDefaults={getGroupDefaults(settings)}
         toolPricesDefault={settings['tool_price_setting.prices']}
+        taskBillingDefault={settings['task_billing_setting.mode']}
         visibleTabs={['groups']}
       />
     ),

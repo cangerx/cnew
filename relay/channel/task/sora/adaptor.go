@@ -288,6 +288,13 @@ func (a *TaskAdaptor) GetChannelName() string {
 }
 
 func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, error) {
+	// Prefer nested New-API style responses first:
+	// {"code":"success","data":{...status/fail_reason...}}
+	// {"status":"FAILURE","fail_reason":"...","data":{"status":"failed","error":{...}}}
+	if info := parseNestedNewAPIVideoTask(respBody); info != nil {
+		return info, nil
+	}
+
 	resTask := responseTask{}
 	if err := common.Unmarshal(respBody, &resTask); err != nil {
 		return nil, errors.Wrap(err, "unmarshal task result failed")
@@ -297,17 +304,17 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 		Code: 0,
 	}
 
-	switch resTask.Status {
-	case "queued", "pending":
+	switch strings.ToLower(resTask.Status) {
+	case "queued", "pending", "not_start", "submitted":
 		taskResult.Status = model.TaskStatusQueued
 	case "processing", "in_progress":
 		taskResult.Status = model.TaskStatusInProgress
-	case "completed":
+	case "completed", "success":
 		taskResult.Status = model.TaskStatusSuccess
 		// Url intentionally left empty — the caller constructs the proxy URL using the public task ID
-	case "failed", "cancelled":
+	case "failed", "cancelled", "failure":
 		taskResult.Status = model.TaskStatusFailure
-		if resTask.Error != nil {
+		if resTask.Error != nil && resTask.Error.Message != "" {
 			taskResult.Reason = resTask.Error.Message
 		} else {
 			taskResult.Reason = "task failed"
@@ -316,9 +323,128 @@ func (a *TaskAdaptor) ParseTaskResult(respBody []byte) (*relaycommon.TaskInfo, e
 	}
 	if resTask.Progress > 0 && resTask.Progress < 100 {
 		taskResult.Progress = fmt.Sprintf("%d%%", resTask.Progress)
+	} else if resTask.Progress >= 100 && taskResult.Status == model.TaskStatusSuccess {
+		taskResult.Progress = "100%"
 	}
 
 	return &taskResult, nil
+}
+
+// parseNestedNewAPIVideoTask understands intermediate New-API / OpenAI-video
+// proxy responses that wrap status under data / fail_reason / FAILURE.
+func parseNestedNewAPIVideoTask(respBody []byte) *relaycommon.TaskInfo {
+	var raw map[string]any
+	if err := common.Unmarshal(respBody, &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+
+	status := ""
+	if s, ok := raw["status"].(string); ok {
+		status = strings.TrimSpace(s)
+	}
+	failReason, _ := raw["fail_reason"].(string)
+	if failReason == "" {
+		if errObj, ok := raw["error"].(map[string]any); ok {
+			if msg, ok := errObj["message"].(string); ok {
+				failReason = msg
+			}
+		}
+	}
+	progress := ""
+	switch p := raw["progress"].(type) {
+	case string:
+		progress = p
+	case float64:
+		if p > 0 {
+			progress = fmt.Sprintf("%d%%", int(p))
+		}
+	case int:
+		if p > 0 {
+			progress = fmt.Sprintf("%d%%", p)
+		}
+	}
+	var data map[string]any
+	if d, ok := raw["data"].(map[string]any); ok {
+		data = d
+	}
+
+	// TaskResponse envelope: {"code":"success","data":{...task fields...}}
+	if code, _ := raw["code"].(string); strings.EqualFold(code, "success") && data != nil {
+		if s, ok := data["status"].(string); ok && s != "" {
+			status = s
+		}
+		if fr, ok := data["fail_reason"].(string); ok && fr != "" {
+			failReason = fr
+		}
+		if p, ok := data["progress"].(string); ok && p != "" {
+			progress = p
+		}
+		// some gateways nest OpenAI video object under data.data
+		if nested, ok := data["data"].(map[string]any); ok {
+			if s, ok := nested["status"].(string); ok && s != "" && status == "" {
+				status = s
+			}
+			if errObj, ok := nested["error"].(map[string]any); ok {
+				if msg, ok := errObj["message"].(string); ok && failReason == "" {
+					failReason = msg
+				}
+			}
+		}
+	}
+
+	// OpenAI video object may live under data with lowercase status.
+	if data != nil {
+		if s, ok := data["status"].(string); ok && s != "" {
+			// Prefer terminal nested status when outer status is missing/queued-like
+			lowerOuter := strings.ToLower(status)
+			lowerInner := strings.ToLower(s)
+			if status == "" || lowerOuter == "queued" || lowerOuter == "pending" || lowerOuter == "not_start" {
+				if lowerInner == "failed" || lowerInner == "cancelled" || lowerInner == "completed" || lowerInner == "success" || lowerInner == "failure" {
+					status = s
+				}
+			}
+		}
+		if errObj, ok := data["error"].(map[string]any); ok {
+			if msg, ok := errObj["message"].(string); ok && failReason == "" {
+				failReason = msg
+			}
+		}
+	}
+
+	if status == "" && failReason == "" {
+		return nil
+	}
+
+	info := &relaycommon.TaskInfo{Code: 0}
+	switch strings.ToLower(status) {
+	case "queued", "pending", "not_start", "submitted":
+		info.Status = model.TaskStatusQueued
+	case "processing", "in_progress":
+		info.Status = model.TaskStatusInProgress
+	case "completed", "success":
+		info.Status = model.TaskStatusSuccess
+	case "failed", "cancelled", "failure":
+		info.Status = model.TaskStatusFailure
+		if failReason != "" {
+			info.Reason = failReason
+		} else {
+			info.Reason = "task failed"
+		}
+	default:
+		// Unknown outer status: if fail_reason present treat as failure.
+		if failReason != "" {
+			info.Status = model.TaskStatusFailure
+			info.Reason = failReason
+		} else {
+			return nil
+		}
+	}
+	if progress != "" {
+		info.Progress = progress
+	} else if info.Status == model.TaskStatusSuccess || info.Status == model.TaskStatusFailure {
+		info.Progress = "100%"
+	}
+	return info
 }
 
 func (a *TaskAdaptor) ConvertToOpenAIVideo(task *model.Task) ([]byte, error) {

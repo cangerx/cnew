@@ -500,11 +500,30 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 				}
 
 				// 其他错误认为是任务失败，记录错误信息并更新任务状态
-				taskResult = relaycommon.FailTaskInfo("upstream returned error")
+				reason := openaiError.Message
+				if reason == "" {
+					reason = "upstream returned error"
+				}
+				taskResult = relaycommon.FailTaskInfo(reason)
 			} else {
-				// unknown error format, log original response
-				logger.LogError(ctx, fmt.Sprintf("Task %s returned empty status with unrecognized error format, response: %s", taskId, string(responseBody)))
-				taskResult = relaycommon.FailTaskInfo("upstream returned unrecognized message")
+				// Also accept New-API style {"status":"FAILURE","fail_reason":"..."} that failed adaptor parse.
+				var raw map[string]any
+				if uerr := common.Unmarshal(responseBody, &raw); uerr == nil {
+					fr, _ := raw["fail_reason"].(string)
+					st, _ := raw["status"].(string)
+					if fr != "" || strings.EqualFold(st, "FAILURE") || strings.EqualFold(st, "failed") {
+						if fr == "" {
+							fr = "upstream returned failure"
+						}
+						taskResult = relaycommon.FailTaskInfo(fr)
+					} else {
+						logger.LogError(ctx, fmt.Sprintf("Task %s returned empty status with unrecognized error format, response: %s", taskId, string(responseBody)))
+						taskResult = relaycommon.FailTaskInfo("upstream returned unrecognized message")
+					}
+				} else {
+					logger.LogError(ctx, fmt.Sprintf("Task %s returned empty status with unrecognized error format, response: %s", taskId, string(responseBody)))
+					taskResult = relaycommon.FailTaskInfo("upstream returned unrecognized message")
+				}
 			}
 		}
 	}
